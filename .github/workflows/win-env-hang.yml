@@ -9,13 +9,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [master, update-to-v4.6.6, update-to-v4.6.7, update-to-v4.7.0]
-        tools: [locked]
-        include:
-          - { ref: update-to-v4.6.7, tools: latest }
-    name: isolated ${{ matrix.tools }} tools / ${{ matrix.ref }}
-    runs-on: windows-latest
-    timeout-minutes: 25
+        # same runners and locks as the publish matrix
+        cfg:
+          - { platform: linux-64, os: ubuntu-latest, build_platform: linux-64 }
+          - { platform: osx-64, os: macos-26-intel, build_platform: osx-64 }
+          - { platform: osx-arm64, os: macos-latest, build_platform: osx-64 }
+          - { platform: win-64, os: windows-latest, build_platform: win-64 }
+    name: publish steps / ${{ matrix.cfg.platform }}
+    runs-on: ${{ matrix.cfg.os }}
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash -el {0}
@@ -23,35 +25,28 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: jupyterlab/jupyterlab-desktop
-          ref: ${{ matrix.ref }}
+          ref: update-to-v4.6.7
           persist-credentials: false
       - uses: conda-incubator/setup-miniconda@fc2d68f6413eb2d87b895e92f8584b5b94a10167 # v3
         with:
           auto-update-conda: true
-          auto-activate-base: true
-          activate-environment: ""
+          auto-activate-base: false
+          activate-environment: build-tools
           channels: conda-forge
-      # Base stays untouched: the 2023 lock on top of it leaves newer plugins behind
-      - name: Create the tools env
+      - run: conda install --file ./workflow_env/conda-${{ matrix.cfg.build_platform }}.lock -y
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24.x'
+      - run: |
+          npm install --global yarn --prefer-offline
+          yarn install
+      - name: Create env installer
+        timeout-minutes: 15
+        run: yarn create_env_installer:${{ matrix.cfg.platform }}
+      - name: Build installer
+        if: matrix.cfg.platform == 'win-64'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
         run: |
-          if [ "${{ matrix.tools }}" = locked ]; then
-            conda create -y -n tools --file ./workflow_env/conda-win-64.lock
-          else
-            conda create -y -n tools --override-channels -c conda-forge conda conda-lock conda-pack
-          fi
-      - name: Create env
-        timeout-minutes: 12
-        run: |
-          conda activate tools
-          conda list | grep -E "^(conda|conda-lock|conda-pack|python) "
-          conda-lock install --conda "$CONDA_PREFIX/Scripts/conda.exe" --no-validate-platform --prefix ./env_installer/jlab_server ./env_installer/conda-win-64.lock
-      - name: Smoke test
-        run: |
-          ./env_installer/jlab_server/python.exe -m jupyterlab --version
-          ./env_installer/jlab_server/python.exe -c "import numpy, pandas, scipy, matplotlib, ipympl, ipywidgets; print('imports ok')"
-      - name: Pack
-        timeout-minutes: 10
-        run: |
-          conda activate tools
-          conda-pack -p ./env_installer/jlab_server -o ./env_installer/jlab_server.tar.gz -q
-          ls -la ./env_installer/jlab_server.tar.gz
+          yarn dist:win-64
+          ls -la dist/*.exe

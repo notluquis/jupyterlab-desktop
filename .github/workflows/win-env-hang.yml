@@ -10,15 +10,12 @@ jobs:
       fail-fast: false
       matrix:
         ref: [master, update-to-v4.6.6, update-to-v4.6.7, update-to-v4.7.0]
-        arm: [control, new-conda-lock, direct-conda]
-        exclude:
-          # the hang is version independent, so one control is enough
-          - { ref: update-to-v4.6.6, arm: control }
-          - { ref: update-to-v4.6.7, arm: control }
-          - { ref: update-to-v4.7.0, arm: control }
-    name: ${{ matrix.arm }} / ${{ matrix.ref }}
+        tools: [locked]
+        include:
+          - { ref: update-to-v4.6.7, tools: latest }
+    name: isolated ${{ matrix.tools }} tools / ${{ matrix.ref }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash -el {0}
@@ -34,23 +31,27 @@ jobs:
           auto-activate-base: true
           activate-environment: ""
           channels: conda-forge
-      - run: conda install --file ./workflow_env/conda-win-64.lock -y
-      - name: Swap in a conda-lock with the threaded reader
-        if: matrix.arm == 'new-conda-lock'
-        run: python -m pip install "conda-lock==2.5.7"
-      - name: Create env
-        timeout-minutes: 10
+      # Base stays untouched: the 2023 lock on top of it leaves newer plugins behind
+      - name: Create the tools env
         run: |
-          if [ "${{ matrix.arm }}" = direct-conda ]; then
-            # conda-lock 2.4.1 reads stderr only after stdout closes, so this size
-            # against the pipe buffer (4096 bytes by default) is what decides it
-            conda create -y -p ./env_installer/jlab_server --file ./env_installer/conda-win-64.lock 2>err.txt || { cat err.txt; exit 1; }
-            echo "STDERR_BYTES=$(wc -c < err.txt) LINES=$(wc -l < err.txt)"
-            cut -c1-300 err.txt | head -60
+          if [ "${{ matrix.tools }}" = locked ]; then
+            conda create -y -n tools --file ./workflow_env/conda-win-64.lock
           else
-            conda-lock install --no-validate-platform --prefix ./env_installer/jlab_server ./env_installer/conda-win-64.lock
+            conda create -y -n tools --override-channels -c conda-forge conda conda-lock conda-pack
           fi
+      - name: Create env
+        timeout-minutes: 12
+        run: |
+          conda activate tools
+          conda list | grep -E "^(conda|conda-lock|conda-pack|python) "
+          conda-lock install --conda "$CONDA_PREFIX/Scripts/conda.exe" --no-validate-platform --prefix ./env_installer/jlab_server ./env_installer/conda-win-64.lock
       - name: Smoke test
         run: |
           ./env_installer/jlab_server/python.exe -m jupyterlab --version
-          ./env_installer/jlab_server/python.exe -c "import numpy, pandas, scipy, matplotlib, ipympl, ipywidgets"
+          ./env_installer/jlab_server/python.exe -c "import numpy, pandas, scipy, matplotlib, ipympl, ipywidgets; print('imports ok')"
+      - name: Pack
+        timeout-minutes: 10
+        run: |
+          conda activate tools
+          conda-pack -p ./env_installer/jlab_server -o ./env_installer/jlab_server.tar.gz -q
+          ls -la ./env_installer/jlab_server.tar.gz
